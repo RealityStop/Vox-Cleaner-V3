@@ -106,6 +106,11 @@ class StaticData:
     BaseColorDefault = (0.6,0.0,0.2,1.0)
     AlphaDefault = False
     EmitStrengthDefault = 8.0
+    
+    # Margin Settings (unified)
+    MarginDefault = 0
+    UVMarginMethodDefault = "SCALED"
+    BakeMarginTypeDefault = "EXTEND"
 
     ModelBackupDefault = True
     OrganiseDefault = True  # Organise model backups
@@ -217,6 +222,27 @@ Affects only Voxel models""") # type: ignore
 
     EmitStrength : bpy.props.FloatProperty(name="", default=StaticData.EmitStrengthDefault,min=0.0, max=100.0, description="""Default emission strength if emission is enabled.
 This can be tweaked later in the shader nodes""") # type: ignore
+
+    # Margin Settings (unified for both UV packing and texture baking)
+    Margin : bpy.props.IntProperty(name="", default=StaticData.MarginDefault, min=0, max=64, description="""Margin/padding in pixels for UV islands and texture baking.
+For pixel-perfect voxel models, use 0. For game engines with mipmaps, try 4-16 pixels depending on texture resolution.
+This margin is applied to both UV island spacing and texture bake bleed""") # type: ignore
+    
+    UVMarginMethod : bpy.props.EnumProperty(name="", default=StaticData.UVMarginMethodDefault,
+        items = [("SCALED", "Scaled", "Use scale of existing UVs to multiply margin", 1),
+                 ("ADD", "Add", "Simple method, just add the margin", 2),
+                 ("FRACTION", "Fraction", "Precisely specify the fraction of the UV unit square for margin (slower)", 3)],
+        description="""Method to use when calculating empty space between UV islands.
+Scaled: Multiplies margin by UV scale (recommended)
+Add: Simple additive margin
+Fraction: Precise fractional margin (slower but most accurate)""") # type: ignore
+    
+    BakeMarginType : bpy.props.EnumProperty(name="", default=StaticData.BakeMarginTypeDefault,
+        items = [("ADJACENT_FACES", "Adjacent Faces", "Use pixels from adjacent faces across UV seams", 1),
+                 ("EXTEND", "Extend", "Extend border pixels outward", 2)],
+        description="""Type of margin to use for texture baking.
+Adjacent Faces: Copies pixels from adjacent faces (better for hard surfaces)
+Extend: Extends edge pixels outward (better for organic models, recommended for voxel art)""") # type: ignore
 
     CreateBackup: bpy.props.BoolProperty(name="Create model backup", default = StaticData.ModelBackupDefault, description="Enabling preserves a version of the original model in the scene") # type: ignore
 
@@ -1711,15 +1737,48 @@ class VoxMethods():
         bpy.ops.mesh.select_all(action='SELECT')
 
         if FlowData.ModelType == "Voxel" and mytool.UVMethod == "smart": 
-            bpy.ops.uv.smart_project(margin_method='SCALED', island_margin=0)
+            # Convert pixel margin to UV ratio based on texture size (calculated later, so use a reasonable default)
+            # For smart project, we use a fallback since FinalTextureSize isn't set yet
+            estimated_size = 512 if mytool.TextureScaleMultiplier == "1" else 1024
+            uv_margin = mytool.Margin / estimated_size if mytool.Margin > 0 else 0
+            bpy.ops.uv.smart_project(margin_method=mytool.UVMarginMethod, island_margin=uv_margin)
         else:bpy.ops.uv.cube_project(cube_size=1)
 
 
         bpy.ops.uv.select_all(action='SELECT')
 
-        if FlowData.ModelType == "Voxel": bpy.ops.uv.pack_islands(rotate=mytool.RotateUV,scale = True, rotate_method='CARDINAL', margin=0, shape_method='CONVEX')
-        elif FlowData.ModelType == "MC": bpy.ops.uv.pack_islands(rotate=True,rotate_method='CARDINAL',scale = True, margin=1/128, shape_method='CONCAVE')
-        else: bpy.ops.uv.pack_islands(rotate=True, rotate_method='ANY', scale = True, margin=1/128, shape_method='CONCAVE')
+        # Use user-defined margin settings for UV packing
+        # Convert pixel margin to UV ratio: margin_pixels / texture_resolution
+        if FlowData.ModelType == "Voxel": 
+            uv_margin_ratio = mytool.Margin / FlowData.FinalTextureSize if mytool.Margin > 0 and FlowData.FinalTextureSize > 0 else 0
+            bpy.ops.uv.pack_islands(
+                rotate=mytool.RotateUV, 
+                scale=True, 
+                rotate_method='CARDINAL', 
+                margin=uv_margin_ratio, 
+                margin_method=mytool.UVMarginMethod,
+                shape_method='CONVEX'
+            )
+        elif FlowData.ModelType == "MC": 
+            uv_margin_ratio = mytool.Margin / FlowData.FinalTextureSize if mytool.Margin > 0 and FlowData.FinalTextureSize > 0 else 1/128
+            bpy.ops.uv.pack_islands(
+                rotate=True, 
+                rotate_method='CARDINAL', 
+                scale=True, 
+                margin=uv_margin_ratio,
+                margin_method=mytool.UVMarginMethod,
+                shape_method='CONCAVE'
+            )
+        else: 
+            uv_margin_ratio = mytool.Margin / FlowData.FinalTextureSize if mytool.Margin > 0 and FlowData.FinalTextureSize > 0 else 1/128
+            bpy.ops.uv.pack_islands(
+                rotate=True, 
+                rotate_method='ANY', 
+                scale=True, 
+                margin=uv_margin_ratio,
+                margin_method=mytool.UVMarginMethod,
+                shape_method='CONCAVE'
+            )
 
         bpy.ops.object.mode_set(mode = 'OBJECT')
 
@@ -2023,11 +2082,19 @@ class VoxMethods():
         else: bpy.context.scene.render.bake.cage_extrusion = 0.01
         bpy.context.scene.render.bake.max_ray_distance = 0.1
         
+        # Use user-defined margin settings for texture baking
         if FlowData.ModelType == "Voxel":
-            bpy.context.scene.render.bake.margin = 0      #margin
+            # For voxel models, use the user-configured margin (default 0 for pixel-perfect)
+            bpy.context.scene.render.bake.margin = mytool.Margin
+            if mytool.Margin > 0:
+                bpy.context.scene.render.bake.margin_type = mytool.BakeMarginType
         else:
-            bpy.context.scene.render.bake.margin = FlowData.Bleed = int(int(FlowData.FinalTextureSize)/128)     # Some calculated Bleed
-            bpy.context.scene.render.bake.margin_type = 'EXTEND'
+            # For MC and non-voxel models, use configured margin or fallback to calculated bleed
+            if mytool.Margin > 0:
+                bpy.context.scene.render.bake.margin = FlowData.Bleed = mytool.Margin
+            else:
+                bpy.context.scene.render.bake.margin = FlowData.Bleed = int(int(FlowData.FinalTextureSize)/128)
+            bpy.context.scene.render.bake.margin_type = mytool.BakeMarginType
 
         # Unhide the Dupe object
         FlowData.DupeObj.hide_set(False)
@@ -2937,6 +3004,10 @@ class ResetSettings(bpy.types.Operator):
         mytool.MCNVResolution = StaticData.MCNVResDefault
         mytool.NVDecimation = StaticData.NVDecimationDefault
 
+        mytool.Margin = StaticData.MarginDefault
+        mytool.UVMarginMethod = StaticData.UVMarginMethodDefault
+        mytool.BakeMarginType = StaticData.BakeMarginTypeDefault
+
         mytool.CreateBackup = StaticData.ModelBackupDefault
         mytool.OrganiseBackups = StaticData.OrganiseDefault
         mytool.TriangulatedExport = StaticData.TriangulateDefault
@@ -3313,6 +3384,15 @@ class VoxSettings(bpy.types.Panel):
             labels.label(text = "UV Projection Method:")
             labels.label(text = "Rotate UV Islands:")
             
+            #Spacing
+            row = labels.row()      
+            row.label(text = "   ")               
+            row.scale_y = StaticData.SeperatorSpacing1
+            
+            labels.label(text = "Margin (px):")
+            labels.label(text = "UV Island Method:")
+            labels.label(text = "Bake Bleed Type:")
+            
             props = split.column(align = True)
             labels.alignment = "LEFT"
             props.prop(mytool, "ResolutionSet")
@@ -3325,6 +3405,15 @@ class VoxSettings(bpy.types.Panel):
             
             props.prop(mytool, "UVMethod")
             props.prop(mytool, "RotateUV")
+            
+            #Spacing
+            row = props.row()      
+            row.label(text = "   ")               
+            row.scale_y = StaticData.SeperatorSpacing1
+            
+            props.prop(mytool, "Margin")
+            props.prop(mytool, "UVMarginMethod")
+            props.prop(mytool, "BakeMarginType")
 
         
         # MC+Non-Voxel Models
@@ -3335,14 +3424,32 @@ class VoxSettings(bpy.types.Panel):
 
             split = row.split(factor = StaticData.VerticalSplitFactor)
 
-            labels = split.column()
+            labels = split.column(align=True)
             labels.alignment = "RIGHT"  
             labels.label(text = "Resolutions:")
             labels.label(text = "Non-Voxel Decimation:")
             
-            props = split.column(align = False)
+            #Spacing
+            row = labels.row()      
+            row.label(text = "   ")               
+            row.scale_y = StaticData.SeperatorSpacing1
+            
+            labels.label(text = "Margin (px):")
+            labels.label(text = "UV Island Method:")
+            labels.label(text = "Bake Bleed Type:")
+            
+            props = split.column(align=True)
             props.prop(mytool, "MCNVResolution")
-            props.prop(mytool, "NVDecimation")      
+            props.prop(mytool, "NVDecimation")
+            
+            #Spacing
+            row = props.row()      
+            row.label(text = "   ")               
+            row.scale_y = StaticData.SeperatorSpacing1
+            
+            props.prop(mytool, "Margin")
+            props.prop(mytool, "UVMarginMethod")
+            props.prop(mytool, "BakeMarginType")      
         
         spacing = col.row()
         spacing.scale_y = StaticData.SeperatorSpacing2
